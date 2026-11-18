@@ -6,6 +6,7 @@ export function createSecurityHeaders(nodeEnv) {
       directives: {
         defaultSrc: ["'self'"],
         baseUri: ["'self'"],
+        formAction: ["'self'"],
         fontSrc: ["'self'", 'data:'],
         // The course editor decodes a selected cover through a local object URL before upload.
         imgSrc: ["'self'", 'data:', 'blob:'],

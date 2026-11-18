@@ -59,6 +59,7 @@ test('production HTTP serves the page, assets, API and client routes on the same
   assert.equal(page.status, 200);
   const policy = page.headers.get('content-security-policy');
   assert.doesNotMatch(policy, /upgrade-insecure-requests/);
+  assert.match(policy, /form-action 'self'/);
   assert.match(policy, /script-src 'self'/);
   assert.match(policy, /img-src 'self' data: blob:/);
   assert.match(policy, /object-src 'none'/);
