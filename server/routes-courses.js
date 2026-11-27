@@ -13,7 +13,7 @@ import { learnerCommentLimiter, learnerReactionLimiter, learnerPlaybackDiagnosti
 import { canonicalCourse, logicalCourseId, publishRevision, publishedVersion } from './course-versioning.js';
 import { certificatePayload, findCourseCertificate, issueCertificateIfComplete } from './certificate-service.js';
 import { syncUnlockedPathStates } from './routes-programs.js';
-import { beginLessonWatch, getLessonWatchProgress, lessonVideoWasWatched, recordLessonWatchProgress, rewindLessonWatch } from './lesson-watch.js';
+import { beginLessonWatch, getLessonWatchProgress, lessonVideoWasWatched, recordLessonWatchProgress, rewindLessonWatch, seekLessonWatch } from './lesson-watch.js';
 import { readMp4Duration } from './mp4-duration.js';
 import { createVideoDurationReader } from './video-duration-reader.js';
 import { selectRandomQuizQuestions } from './quiz-question-selection.js';
@@ -454,6 +454,11 @@ courseRouter.post('/lessons/:lessonId/watch-progress/start', async (req, res) =>
 courseRouter.post('/lessons/:lessonId/watch-progress/rewind', (req, res) => {
   const lesson = requireWatchableLesson(req.params.lessonId, req.currentUser);
   res.json(rewindLessonWatch(req.currentUser, lesson.lesson_id, req.body?.positionSeconds));
+});
+
+courseRouter.post('/lessons/:lessonId/watch-progress/seek', (req, res) => {
+  const lesson = requireWatchableLesson(req.params.lessonId, req.currentUser);
+  res.json(seekLessonWatch(req.currentUser, lesson.lesson_id, req.body?.positionSeconds));
 });
 
 courseRouter.post('/lessons/:lessonId/playback-diagnostics', learnerPlaybackDiagnosticLimiter, (req, res) => {

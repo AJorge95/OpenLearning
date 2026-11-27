@@ -55,7 +55,7 @@ const markWatchAnomalyAlertedStatement = db.prepare(`UPDATE lesson_watch_telemet
 const updateWatchProgressStatement = db.prepare(`UPDATE lesson_watch_progress SET watched_until_seconds = ?, duration_seconds = ?,
   last_position_seconds = ?, last_heartbeat_at = ?, pending_credit_seconds = ?, updated_at = CURRENT_TIMESTAMP
   WHERE user_id = ? AND lesson_id = ?`);
-const rewindWatchProgressStatement = db.prepare(`UPDATE lesson_watch_progress SET last_position_seconds = ?,
+const setWatchPositionStatement = db.prepare(`UPDATE lesson_watch_progress SET last_position_seconds = ?,
   last_heartbeat_at = ?, pending_credit_seconds = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND lesson_id = ?`);
 const beginWatchTransaction = db.transaction((userId, lessonId, durationSeconds, now, watchedUntilSeconds) => {
   beginWatchStatement.run(userId, lessonId, durationSeconds, now);
@@ -195,8 +195,25 @@ export function rewindLessonWatch(user, lessonId, position) {
   }
 
   const now = Date.now();
-  rewindWatchProgressStatement.run(position, now, user.id, lessonId);
+  setWatchPositionStatement.run(position, now, user.id, lessonId);
   const updated = { ...row, last_position_seconds: position, last_heartbeat_at: now };
+  return { ...responseFor(user, lessonId, updated), accepted: true };
+}
+
+export function seekLessonWatch(user, lessonId, position) {
+  const row = watchRecord(user.id, lessonId);
+  if (!row || !row.last_heartbeat_at) fail(409, 'Start the video before seeking.', 'watch_not_started');
+  if (typeof position !== 'number' || !Number.isFinite(position)
+    || row.duration_seconds <= 0 || position < 0 || position > row.duration_seconds) {
+    fail(400, 'Video playback position is invalid.', 'invalid_watch_seek');
+  }
+  if (position > row.watched_until_seconds) {
+    fail(422, 'You can seek only within video time already watched.', 'unwatched_seek');
+  }
+
+  const now = Date.now();
+  setWatchPositionStatement.run(position, now, user.id, lessonId);
+  const updated = { ...row, last_position_seconds: position, last_heartbeat_at: now, pending_credit_seconds: 0 };
   return { ...responseFor(user, lessonId, updated), accepted: true };
 }
 

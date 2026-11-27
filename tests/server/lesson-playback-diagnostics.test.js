@@ -123,6 +123,27 @@ test('manual rewind recovers from the saved checkpoint when the browser is at a 
   assert.equal(db.prepare('SELECT watched_seconds FROM lesson_watch_telemetry').get().watched_seconds, checkpointSeconds);
 });
 
+test('timeline seeks may move within verified watch time but cannot advance its boundary', async () => {
+  db.prepare(`UPDATE lesson_watch_progress SET pending_credit_seconds = 3
+    WHERE user_id = 'playback-learner' AND lesson_id = 'playback-lesson'`).run();
+  const telemetryBefore = db.prepare('SELECT watched_seconds FROM lesson_watch_telemetry').get().watched_seconds;
+  const seek = await fetch(route('watch-progress/seek'), { method: 'POST', headers,
+    body: JSON.stringify({ positionSeconds: 1200 }) });
+  const result = await seek.json();
+  assert.equal(seek.status, 200);
+  assert.equal(result.accepted, true);
+  assert.equal(result.lastPositionSeconds, 1200);
+  assert.equal(result.watchedUntilSeconds, checkpointSeconds);
+  assert.equal(db.prepare('SELECT watched_seconds FROM lesson_watch_telemetry').get().watched_seconds, telemetryBefore);
+  assert.equal(db.prepare('SELECT pending_credit_seconds FROM lesson_watch_progress').get().pending_credit_seconds, 0);
+
+  const rejected = await fetch(route('watch-progress/seek'), { method: 'POST', headers,
+    body: JSON.stringify({ positionSeconds: checkpointSeconds + 1 }) });
+  assert.equal(rejected.status, 422);
+  assert.equal((await rejected.json()).code, 'unwatched_seek');
+  assert.equal(db.prepare('SELECT last_position_seconds FROM lesson_watch_progress').get().last_position_seconds, 1200);
+});
+
 test('bounded playback diagnostics do not mutate watch progress and require authentication', async () => {
   const before = db.prepare('SELECT * FROM lesson_watch_progress').get();
   const telemetryBefore = db.prepare('SELECT * FROM lesson_watch_telemetry').get();

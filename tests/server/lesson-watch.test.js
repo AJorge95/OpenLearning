@@ -255,6 +255,40 @@ test('successive stall-recovery rewinds preserve the verified watch credit', () 
   });
 });
 
+test('direct seeks stay within the verified watch range without changing watch credit', () => {
+  const learner = { id: 'watch-learner', role: 'learner' };
+  withFakeClock(2_950_000, (advance) => {
+    lessonWatch.beginLessonWatch(learner, 'watch-lesson', 100);
+    advance(4_000);
+    lessonWatch.recordLessonWatchProgress(learner, 'watch-lesson', 4);
+    advance(4_000);
+    lessonWatch.recordLessonWatchProgress(learner, 'watch-lesson', 8);
+    database.prepare(`UPDATE lesson_watch_progress SET pending_credit_seconds = 2
+      WHERE user_id = ? AND lesson_id = ?`).run(learner.id, 'watch-lesson');
+
+    const beforeCredit = database.prepare(`SELECT watched_seconds FROM lesson_watch_telemetry
+      WHERE user_id = ? AND lesson_id = ?`).get(learner.id, 'watch-lesson').watched_seconds;
+    const backward = lessonWatch.seekLessonWatch(learner, 'watch-lesson', 2);
+    assert.equal(backward.accepted, true);
+    assert.equal(backward.lastPositionSeconds, 2);
+    assert.equal(backward.watchedUntilSeconds, 8);
+    assert.equal(database.prepare(`SELECT pending_credit_seconds FROM lesson_watch_progress
+      WHERE user_id = ? AND lesson_id = ?`).get(learner.id, 'watch-lesson').pending_credit_seconds, 0);
+
+    advance(1_000);
+    const forwardWithinWatchedRange = lessonWatch.seekLessonWatch(learner, 'watch-lesson', 8);
+    assert.equal(forwardWithinWatchedRange.accepted, true);
+    assert.equal(forwardWithinWatchedRange.lastPositionSeconds, 8);
+    assert.equal(forwardWithinWatchedRange.watchedUntilSeconds, 8);
+    assert.equal(database.prepare(`SELECT watched_seconds FROM lesson_watch_telemetry
+      WHERE user_id = ? AND lesson_id = ?`).get(learner.id, 'watch-lesson').watched_seconds, beforeCredit);
+
+    assertApiError(() => lessonWatch.seekLessonWatch(learner, 'watch-lesson', 8.1), 422, 'unwatched_seek');
+    assert.equal(lessonWatch.getLessonWatchProgress(learner, 'watch-lesson').lastPositionSeconds, 8);
+    assertApiError(() => lessonWatch.seekLessonWatch(learner, 'watch-lesson', -1), 400, 'invalid_watch_seek');
+  });
+});
+
 test('watch progress rejects fast forward jumps and retains the watched high-water mark', () => {
   const learner = { id: 'watch-learner', role: 'learner' };
   withFakeClock(1_000_000, (advance) => {

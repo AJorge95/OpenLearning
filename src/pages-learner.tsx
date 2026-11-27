@@ -24,6 +24,7 @@ import type { PendingVideoResume } from './video-recovery';
 import { captureVideoPlaybackDiagnostics } from './video-playback-diagnostics';
 import type { VideoPlaybackEvent } from './video-playback-diagnostics';
 import { withVideoWatchTimeout } from './video-watch-request';
+import { clampVideoSeekTarget, getVideoSeekLimit } from './video-seeking';
 import { useAuth } from './auth-context';
 import type { Course, CourseCertificate, CourseModule, LessonComment, LessonFeedback, LessonReaction, QuizAttempt, QuizAttemptPreview, QuizQuestion } from './types';
 
@@ -671,6 +672,8 @@ export function CoursePlayerPage() {
   const [selectedCaptionId, setSelectedCaptionId] = useState('');
   const [videoPosition, setVideoPosition] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
+  const [videoSeekPreview, setVideoSeekPreview] = useState<number | null>(null);
+  const [videoSeekSaving, setVideoSeekSaving] = useState(false);
   const [videoBuffering, setVideoBuffering] = useState(false);
   const [videoRecovering, setVideoRecovering] = useState(false);
   const [videoStalled, setVideoStalled] = useState(false);
@@ -697,6 +700,10 @@ export function CoursePlayerPage() {
   const commentSavingLessonIdsRef = useRef(new Set<string>());
   const [commentsLoading, setCommentsLoading] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoSeekInteractionRef = useRef(false);
+  const videoSeekSavingRef = useRef(false);
+  const videoSeekPreviewRef = useRef<number | null>(null);
+  const videoSeekResumePlaybackRef = useRef(false);
   const videoPlayerFrameRef = useRef<HTMLDivElement | null>(null);
   const playbackPositionRef = useRef(0);
   const playbackRequestedRef = useRef(false);
@@ -746,7 +753,7 @@ export function CoursePlayerPage() {
   }, []);
 
   function retryWatchProgressLoad() {
-    if (!canRetryWatchProgressLoad || retryingWatchProgressLoad || !watchRequired || !current || current.locked) return;
+    if (!canRetryWatchProgressLoad || retryingWatchProgressLoad || !watchTrackingActive || !current || current.locked) return;
     const requestedLessonId = lessonId;
     watchRequestControllerRef.current?.abort();
     const controller = new AbortController();
@@ -873,6 +880,7 @@ export function CoursePlayerPage() {
   // Every authenticated viewer of the learning player must use verified
   // playback. Staff can still edit course media in the management interface.
   const watchRequired = Boolean(current?.hasVideo);
+  const watchTrackingActive = watchRequired && !current?.completed;
   const watchReadyForCurrent = watchProgress.lessonId === lessonId && watchProgress.ready;
   const watchedForCurrent = watchProgress.lessonId === lessonId && watchProgress.complete;
   // Completed lessons keep review playback available without implying that completion is still locked.
@@ -893,6 +901,13 @@ export function CoursePlayerPage() {
     watchedUntilSeconds: watchProgress.lessonId === lessonId ? watchProgress.watchedUntilSeconds : 0,
     durationSeconds: videoDuration,
   });
+  const seekLimitSeconds = getVideoSeekLimit({
+    completed: Boolean(current?.completed),
+    durationSeconds: videoDuration,
+    watchedUntilSeconds: watchProgress.lessonId === lessonId ? watchProgress.watchedUntilSeconds : 0,
+  });
+  const videoSeekValue = videoSeekPreview ?? videoPosition;
+  const seekableCoveragePercent = current?.completed ? 100 : videoWatchProgressDisplay.percentage;
   const lessonCanBeCompleted = !watchRequired || current?.completed || watchedForCurrent;
   const commentDraft = commentDrafts[lessonId] ?? '';
   const commentSaving = commentSavingLessonIds.has(lessonId);
@@ -926,6 +941,12 @@ export function CoursePlayerPage() {
     if (videoRecoveryTimerRef.current !== null) window.clearTimeout(videoRecoveryTimerRef.current);
     videoRecoveryTimerRef.current = null;
     setRewindSaving(false);
+    setVideoSeekPreview(null);
+    videoSeekPreviewRef.current = null;
+    videoSeekInteractionRef.current = false;
+    videoSeekSavingRef.current = false;
+    videoSeekResumePlaybackRef.current = false;
+    setVideoSeekSaving(false);
     setVideoBuffering(false);
     setVideoRecovering(false);
     setVideoStalled(false);
@@ -937,8 +958,8 @@ export function CoursePlayerPage() {
     setVideoDuration(0);
     setWatchProgress({
       lessonId: requestedLessonId,
-      ready: !watchRequired || Boolean(current?.locked),
-      required: Boolean(watchRequired),
+      ready: !watchTrackingActive || Boolean(current?.locked),
+      required: Boolean(watchTrackingActive),
       started: false,
       complete: Boolean(current?.completed),
       watchedUntilSeconds: 0,
@@ -946,7 +967,7 @@ export function CoursePlayerPage() {
       durationSeconds: 0,
     });
     videoRef.current?.pause();
-    if (!watchRequired || !current || current.locked) {
+    if (!watchTrackingActive || !current || current.locked) {
       return () => {
         watchRequestControllerRef.current?.abort();
         watchRequestControllerRef.current = null;
@@ -957,7 +978,7 @@ export function CoursePlayerPage() {
       watchRequestControllerRef.current?.abort();
       watchRequestControllerRef.current = null;
     };
-  }, [courseId, lessonId, watchRequired, current?.locked, current?.completed, loadWatchProgress]);
+  }, [courseId, lessonId, watchTrackingActive, current?.locked, current?.completed, loadWatchProgress]);
 
   useEffect(() => {
     const routeKey = `${courseId}:${lessonId}`;
@@ -1194,12 +1215,12 @@ export function CoursePlayerPage() {
     const shouldResumePlayback = shouldResumeVideoPlayback({
       requested: resumePlayback && playbackRequestedRef.current,
       lessonId: requestedLessonId,
-      watchRequired,
+      watchRequired: watchTrackingActive,
       watchProgress,
       startedLessonId: watchStartedLessonRef.current,
       verifiedResume,
     });
-    const verifiedPosition = resumePositionOverride ?? (watchRequired && watchStartedLessonRef.current === requestedLessonId
+    const verifiedPosition = resumePositionOverride ?? (watchTrackingActive && watchStartedLessonRef.current === requestedLessonId
       ? playbackPositionRef.current
       : video.currentTime);
     pendingVideoResumeRef.current = { lessonId: requestedLessonId, position: verifiedPosition, resumePlayback: shouldResumePlayback };
@@ -1230,6 +1251,11 @@ export function CoursePlayerPage() {
     const video = videoRef.current;
     const requestedLessonId = lessonId;
     if (!video || !watchReadyForCurrent || current?.locked) return;
+    if (!watchTrackingActive) {
+      playbackRequestedRef.current = true;
+      retryVideo(true, false, video.currentTime);
+      return;
+    }
     const generation = ++progressReportGenerationRef.current;
     playbackRequestedRef.current = true;
     videoRecoveryStateRef.current = null;
@@ -1280,7 +1306,7 @@ export function CoursePlayerPage() {
     if (!recoveryState || recoveryState.lessonId !== requestedLessonId) {
       recoveryState = {
         lessonId: requestedLessonId,
-        checkpointSeconds: watchRequired && watchStartedLessonRef.current === requestedLessonId
+        checkpointSeconds: watchTrackingActive && watchStartedLessonRef.current === requestedLessonId
           ? playbackPositionRef.current
           : video.currentTime,
         attempts: 0,
@@ -1302,7 +1328,7 @@ export function CoursePlayerPage() {
       if (routeLessonIdRef.current !== requestedLessonId || videoRecoveryStateRef.current !== recoveryState) return;
 
       const watchWasStarted = watchStartedLessonRef.current === requestedLessonId;
-      if (watchRequired && watchWasStarted) {
+      if (watchTrackingActive && watchWasStarted) {
         const saved = await withVideoWatchTimeout((signal) => api.get<Omit<LessonWatchProgress, 'lessonId' | 'ready' | 'started'>>(
           `/api/lessons/${requestedLessonId}/watch-progress`, { signal },
         ), watchRequestControllerRef.current?.signal);
@@ -1320,7 +1346,7 @@ export function CoursePlayerPage() {
         }
       }
       // Calculate after earlier writes settle and the durable checkpoint is read.
-      const lastPositionSeconds = watchRequired && watchWasStarted ? playbackPositionRef.current : video.currentTime;
+      const lastPositionSeconds = watchTrackingActive && watchWasStarted ? playbackPositionRef.current : video.currentTime;
       const plan = getVideoStallRecoveryPlan({ attempts: recoveryState.attempts, lastPositionSeconds });
       if (plan.kind === 'manual') {
         recoveryState.inFlight = false;
@@ -1333,7 +1359,7 @@ export function CoursePlayerPage() {
       recoveryState.attempts = plan.attempt;
       reportVideoPlaybackDiagnostic('recovery-attempt');
       let resumePosition = plan.targetPositionSeconds;
-      if (watchRequired && watchWasStarted && plan.rewindSeconds > 0) {
+      if (watchTrackingActive && watchWasStarted && plan.rewindSeconds > 0) {
         const result = await withVideoWatchTimeout((signal) => api.post<Omit<LessonWatchProgress, 'lessonId' | 'ready' | 'started'>>(
           `/api/lessons/${requestedLessonId}/watch-progress/rewind`, { positionSeconds: plan.targetPositionSeconds }, { signal },
         ), watchRequestControllerRef.current?.signal);
@@ -1344,14 +1370,14 @@ export function CoursePlayerPage() {
           ? { ...previousProgress, ...result, started: true, ready: true }
           : previousProgress);
         resumePosition = result.lastPositionSeconds;
-      } else if (watchRequired && watchWasStarted) {
+      } else if (watchTrackingActive && watchWasStarted) {
         resumePosition = playbackPositionRef.current;
       }
 
       if (routeLessonIdRef.current !== requestedLessonId || videoRecoveryStateRef.current !== recoveryState) return;
       recoveryState.inFlight = false;
       setWatchError('');
-      retryVideo(true, watchRequired && watchWasStarted, resumePosition);
+      retryVideo(true, watchTrackingActive && watchWasStarted, resumePosition);
     }).catch((cause) => {
       recoveryState.inFlight = false;
       if (routeLessonIdRef.current === requestedLessonId && videoRecoveryStateRef.current === recoveryState
@@ -1413,6 +1439,17 @@ export function CoursePlayerPage() {
     playbackRequestedRef.current = true;
     if (videoReloadingRef.current || videoStalled) {
       retryVideoManually();
+      return;
+    }
+    if (!watchTrackingActive) {
+      try {
+        await video.play();
+      } catch {
+        if (routeLessonIdRef.current !== requestedLessonId) return;
+        playbackRequestedRef.current = false;
+        setVideoPlaying(false);
+        setWatchError('The video could not be started. Try again.');
+      }
       return;
     }
     const generation = progressReportGenerationRef.current;
@@ -1496,7 +1533,7 @@ export function CoursePlayerPage() {
   function reportVideoProgress(force = false, positionOverride?: number, event: VideoPlaybackEvent = 'timeupdate') {
     const video = videoRef.current;
     const requestedLessonId = lessonId;
-    if (!watchRequired || !video || !watchReadyForCurrent || current?.locked
+    if (!watchTrackingActive || videoSeekInteractionRef.current || !video || !watchReadyForCurrent || current?.locked
       || watchStartedLessonRef.current !== requestedLessonId
       || videoReloadingRef.current
       || !Number.isFinite(video.duration) || video.duration <= 0) return;
@@ -1567,7 +1604,7 @@ export function CoursePlayerPage() {
   reportVideoProgressRef.current = reportVideoProgress;
 
   useEffect(() => {
-    if (!watchRequired) return;
+    if (!watchTrackingActive) return;
     const pauseWhenHidden = () => {
       const video = videoRef.current;
       if (document.visibilityState === 'hidden' && video && !video.paused && !video.ended) {
@@ -1580,7 +1617,7 @@ export function CoursePlayerPage() {
     };
     document.addEventListener('visibilitychange', pauseWhenHidden);
     return () => document.removeEventListener('visibilitychange', pauseWhenHidden);
-  }, [watchRequired, lessonId]);
+  }, [watchTrackingActive, lessonId]);
 
   function updateVideoPosition() {
     const video = videoRef.current;
@@ -1592,7 +1629,7 @@ export function CoursePlayerPage() {
       lessonId,
       recoveryLessonId: recoveryState.lessonId,
       positionSeconds: position,
-      verifiedPositionSeconds: watchRequired ? playbackPositionRef.current : position,
+      verifiedPositionSeconds: watchTrackingActive ? playbackPositionRef.current : position,
       recoveryCheckpointSeconds: recoveryState.checkpointSeconds,
     })) videoRecoveryStateRef.current = null;
     const observedPosition = observedVideoPositionRef.current;
@@ -1603,7 +1640,7 @@ export function CoursePlayerPage() {
       setVideoStalled(false);
       scheduleVideoStallRecovery(false);
     }
-    if (!watchRequired) {
+    if (!watchTrackingActive) {
       setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0);
       return;
     }
@@ -1611,9 +1648,116 @@ export function CoursePlayerPage() {
     reportVideoProgress();
   }
 
+  function beginVideoSeek() {
+    const video = videoRef.current;
+    if (!video || !watchReadyForCurrent || videoSeekInteractionRef.current || videoSeekSavingRef.current) return;
+    videoSeekResumePlaybackRef.current = !video.paused && playbackRequestedRef.current;
+    if (watchTrackingActive && videoSeekResumePlaybackRef.current) {
+      reportVideoProgress(true, video.currentTime, 'pause');
+    }
+    videoSeekInteractionRef.current = true;
+    videoSeekPreviewRef.current = video.currentTime;
+    setVideoSeekPreview(video.currentTime);
+    if (videoSeekResumePlaybackRef.current) {
+      playbackRequestedRef.current = false;
+      video.pause();
+    }
+  }
+
+  function previewVideoSeek(positionSeconds: number) {
+    if (!videoSeekInteractionRef.current) beginVideoSeek();
+    if (!videoSeekInteractionRef.current) return;
+    const targetPosition = clampVideoSeekTarget(positionSeconds, seekLimitSeconds);
+    videoSeekPreviewRef.current = targetPosition;
+    setVideoSeekPreview(targetPosition);
+  }
+
+  async function resumeAfterVideoSeek(video: HTMLVideoElement, requestedLessonId: string, shouldResume: boolean) {
+    if (!shouldResume || routeLessonIdRef.current !== requestedLessonId || videoRef.current !== video) return;
+    playbackRequestedRef.current = true;
+    try {
+      await video.play();
+    } catch {
+      if (routeLessonIdRef.current !== requestedLessonId) return;
+      playbackRequestedRef.current = false;
+      setVideoPlaying(false);
+      setWatchError('Your saved position is restored. Select Play to continue.');
+    }
+  }
+
+  function commitVideoSeek() {
+    const video = videoRef.current;
+    if (!video || !videoSeekInteractionRef.current || videoSeekSavingRef.current) return;
+    const requestedLessonId = lessonId;
+    const targetPosition = clampVideoSeekTarget(videoSeekPreviewRef.current ?? videoPosition, seekLimitSeconds);
+    const shouldResume = videoSeekResumePlaybackRef.current;
+    videoSeekInteractionRef.current = false;
+    videoSeekPreviewRef.current = null;
+    videoSeekResumePlaybackRef.current = false;
+    setVideoSeekPreview(null);
+
+    if (!watchTrackingActive) {
+      playbackPositionRef.current = targetPosition;
+      video.currentTime = targetPosition;
+      setVideoPosition(targetPosition);
+      void resumeAfterVideoSeek(video, requestedLessonId, shouldResume);
+      return;
+    }
+
+    videoSeekSavingRef.current = true;
+    setVideoSeekSaving(true);
+    const generation = progressReportGenerationRef.current;
+    progressReportChainRef.current = progressReportChainRef.current.catch(() => undefined).then(async () => {
+      try {
+        if (routeLessonIdRef.current !== requestedLessonId || progressReportGenerationRef.current !== generation) return;
+        const result = await withVideoWatchTimeout((signal) => api.post<Omit<LessonWatchProgress, 'lessonId' | 'ready' | 'started'> & { accepted: boolean }>(
+          `/api/lessons/${requestedLessonId}/watch-progress/seek`, { positionSeconds: targetPosition }, { signal },
+        ), watchRequestControllerRef.current?.signal);
+        if (routeLessonIdRef.current !== requestedLessonId || progressReportGenerationRef.current !== generation) return;
+        playbackPositionRef.current = result.lastPositionSeconds;
+        lastProgressReportAtRef.current = Date.now();
+        setWatchProgress((previousProgress) => previousProgress.lessonId === requestedLessonId
+          ? { ...previousProgress, ...result, started: true, ready: true }
+          : previousProgress);
+        video.currentTime = result.lastPositionSeconds;
+        setVideoPosition(result.lastPositionSeconds);
+        setWatchError('');
+      } catch (cause) {
+        if (routeLessonIdRef.current !== requestedLessonId || progressReportGenerationRef.current !== generation) return;
+        let savedPosition = playbackPositionRef.current;
+        try {
+          const saved = await withVideoWatchTimeout((signal) => api.get<Omit<LessonWatchProgress, 'lessonId' | 'ready' | 'started'>>(
+            `/api/lessons/${requestedLessonId}/watch-progress`, { signal },
+          ), watchRequestControllerRef.current?.signal);
+          if (routeLessonIdRef.current !== requestedLessonId || progressReportGenerationRef.current !== generation) return;
+          savedPosition = saved.lastPositionSeconds;
+          playbackPositionRef.current = savedPosition;
+          setWatchProgress((previousProgress) => previousProgress.lessonId === requestedLessonId
+            ? { ...previousProgress, ...saved, started: true, ready: true }
+            : previousProgress);
+        } catch {
+          // Fall back to the last checkpoint already confirmed by this page.
+        }
+        if (routeLessonIdRef.current !== requestedLessonId || progressReportGenerationRef.current !== generation) return;
+        playbackPositionRef.current = savedPosition;
+        video.currentTime = savedPosition;
+        setVideoPosition(savedPosition);
+        setWatchError(cause instanceof ApiError
+          ? cause.message
+          : 'Video position could not be changed. Your last verified position was restored.');
+      } finally {
+        if (routeLessonIdRef.current === requestedLessonId) {
+          videoSeekSavingRef.current = false;
+          setVideoSeekSaving(false);
+          await resumeAfterVideoSeek(video, requestedLessonId, shouldResume);
+        }
+      }
+    });
+  }
+
   function guardVideoSeek(event: React.SyntheticEvent<HTMLVideoElement>) {
     const video = event.currentTarget;
-    if (!watchRequired || !watchReadyForCurrent
+    if (!watchTrackingActive || !watchReadyForCurrent
       || Math.abs(video.currentTime - playbackPositionRef.current) <= 0.15) return;
     reportVideoPlaybackDiagnostic('seeking');
     progressReportGenerationRef.current += 1;
@@ -1635,7 +1779,15 @@ export function CoursePlayerPage() {
   function rewindVideo30Seconds() {
     const video = videoRef.current;
     const requestedLessonId = lessonId;
-    if (!video || !watchReadyForCurrent || !watchProgress.started || rewindSaving
+    if (!video || !watchReadyForCurrent || video.currentTime <= 0) return;
+    if (!watchTrackingActive) {
+      const targetPosition = Math.max(0, video.currentTime - 30);
+      playbackPositionRef.current = targetPosition;
+      video.currentTime = targetPosition;
+      setVideoPosition(targetPosition);
+      return;
+    }
+    if (!watchProgress.started || rewindSaving
       || watchStartedLessonRef.current !== requestedLessonId || video.currentTime <= 0) return;
     const resumePlayback = playbackRequestedRef.current || video.ended || videoStalled || videoError;
     playbackRequestedRef.current = resumePlayback;
@@ -1737,7 +1889,7 @@ export function CoursePlayerPage() {
       {/* Keep the restricted watch controls inside the fullscreen subtree. */}
       <div ref={videoPlayerFrameRef} className="video-player-frame">
       <section className="video-stage">
-        {current.hasVideo && current.mediaUrl ? <video ref={videoRef} controls={!watchRequired} controlsList="nodownload noplaybackrate noremoteplayback" disablePictureInPicture disableRemotePlayback playsInline tabIndex={watchRequired ? -1 : undefined} preload="metadata" src={current.mediaUrl} poster={course.coverUrl || undefined} aria-label={current.title}
+        {current.hasVideo && current.mediaUrl ? <video ref={videoRef} controls={false} controlsList="nodownload noplaybackrate noremoteplayback" disablePictureInPicture disableRemotePlayback playsInline tabIndex={watchRequired ? -1 : undefined} preload="metadata" src={current.mediaUrl} poster={course.coverUrl || undefined} aria-label={current.title}
           onLoadedMetadata={(event) => {
             const video = event.currentTarget;
             selectVideoCaptionTrack(video, activeCaptionId);
@@ -1780,7 +1932,7 @@ export function CoursePlayerPage() {
           onSeeking={guardVideoSeek}
           onRateChange={enforceNormalPlaybackRate}
           onPlay={(event) => {
-            if (watchRequired && (!playbackRequestedRef.current || watchStartedLessonRef.current !== lessonId)) {
+            if (watchTrackingActive && (!playbackRequestedRef.current || watchStartedLessonRef.current !== lessonId)) {
               event.currentTarget.pause();
               return;
             }
@@ -1789,7 +1941,7 @@ export function CoursePlayerPage() {
             scheduleVideoStallRecovery(false);
           }}
           onPlaying={(event) => {
-            if (watchRequired && !playbackRequestedRef.current) {
+            if (watchTrackingActive && !playbackRequestedRef.current) {
               event.currentTarget.pause();
               return;
             }
@@ -1812,19 +1964,19 @@ export function CoursePlayerPage() {
           onPause={(event) => {
             setVideoPlaying(false);
             if (!videoReloadingRef.current) clearVideoStallState();
-            if (watchRequired && playbackRequestedRef.current && !event.currentTarget.ended
+            if (watchTrackingActive && playbackRequestedRef.current && !event.currentTarget.ended
               && !videoReloadingRef.current && document.visibilityState !== 'hidden'
               && watchStartedLessonRef.current === lessonId) {
               startAutomaticVideoRecovery(lessonId);
               return;
             }
-            if (watchRequired && pendingVisibilityResumeLessonRef.current?.lessonId !== lessonId) reportVideoProgress(true, undefined, 'pause');
+            if (watchTrackingActive && pendingVisibilityResumeLessonRef.current?.lessonId !== lessonId) reportVideoProgress(true, undefined, 'pause');
           }}
           onEnded={() => { clearVideoStallState(); setVideoPlaying(false); reportVideoProgress(true, undefined, 'ended'); }}
           onClick={() => { if (watchRequired) void toggleVideoPlayback(); }}
           onContextMenu={(event) => { if (watchRequired) event.preventDefault(); }}
           onKeyDown={(event) => {
-            if (watchRequired && ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', '+', '-', '='].includes(event.key)) event.preventDefault();
+            if (watchTrackingActive && ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', '+', '-', '='].includes(event.key)) event.preventDefault();
           }}
           onError={() => {
             reportVideoPlaybackDiagnostic('media-error');
@@ -1845,13 +1997,35 @@ export function CoursePlayerPage() {
           {current.captions.map((caption) => <track key={caption.id} data-caption-id={caption.id} kind="captions" src={caption.url} srcLang={caption.language} label={caption.label} />)}
         </video> : <div className="video-missing"><Play size={36} aria-hidden="true" /><span>Video not available</span></div>}
       </section>
-      {watchRequired && current.hasVideo && <div className={`lesson-video-controls${current.captions.length ? ' has-caption-tracks' : ''}`} role="group" aria-label="Video playback controls">
+      {current.hasVideo && <div className={`lesson-video-controls${current.captions.length ? ' has-caption-tracks' : ''}`} role="group" aria-label="Video playback controls">
         {/* Button labels name each control; playback glyphs are visual affordances only. */}
         <button className="video-control-button video-play-button" type="button" aria-label={videoPlaying ? 'Pause video' : 'Play video'} disabled={!watchReadyForCurrent || videoError} onClick={() => void toggleVideoPlayback()}>{videoPlaying ? <Pause size={18} fill="currentColor" aria-hidden="true" /> : <Play size={18} fill="currentColor" aria-hidden="true" />}</button>
-        <button className="video-control-button video-rewind-button" type="button" aria-label="Rewind 30 seconds" title="Rewind 30 seconds" disabled={!watchReadyForCurrent || !watchProgress.started || rewindSaving || videoPosition <= 0} onClick={rewindVideo30Seconds}><RotateCcw size={16} aria-hidden="true" /><span>30s</span></button>
+        <button className="video-control-button video-rewind-button" type="button" aria-label="Rewind 30 seconds" title="Rewind 30 seconds" disabled={!watchReadyForCurrent || (!current.completed && (!watchProgress.started || rewindSaving)) || videoPosition <= 0} onClick={rewindVideo30Seconds}><RotateCcw size={16} aria-hidden="true" /><span>30s</span></button>
         {/* Timer names the clock while keeping per-second updates out of live announcements. */}
         <span className="video-clock" role="timer" aria-label="Current video time">{videoClock(videoPosition)} <span>/</span> {videoClock(videoDuration)}</span>
-        <div className="video-watch-progress" role="progressbar" aria-label="Video watch progress; seeking is disabled" aria-valuemin={0} aria-valuemax={videoWatchProgressDisplay.ariaMax} aria-valuenow={videoWatchProgressDisplay.ariaValue} aria-valuetext={videoWatchProgressDisplay.ariaValueText}><span style={{ width: `${videoWatchProgressDisplay.percentage}%` }} /></div>
+        <div className="video-seek-control">
+          <span className="video-seek-fill" style={{ width: `${seekableCoveragePercent}%` }} aria-hidden="true" />
+          <input
+            className="video-seek-slider"
+            type="range"
+            min="0"
+            max={videoDuration || 1}
+            step="0.1"
+            value={Math.min(videoDuration || 1, Math.max(0, videoSeekValue))}
+            aria-label="Video timeline"
+            aria-valuetext={`${videoClock(videoSeekValue)} of ${videoClock(videoDuration)}${current.completed ? '' : `. Seekable through ${videoClock(seekLimitSeconds)}`}`}
+            disabled={!watchReadyForCurrent || videoSeekSaving || !videoDuration || (!current.completed && seekLimitSeconds <= 0)}
+            onPointerDown={beginVideoSeek}
+            onPointerUp={commitVideoSeek}
+            onPointerCancel={commitVideoSeek}
+            onKeyDown={(event) => {
+              if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) beginVideoSeek();
+            }}
+            onKeyUp={commitVideoSeek}
+            onBlur={commitVideoSeek}
+            onChange={(event) => previewVideoSeek(Number(event.target.value))}
+          />
+        </div>
         <button className="video-control-button" type="button" aria-label={videoMuted ? 'Unmute video' : 'Mute video'} aria-pressed={videoMuted} onClick={() => updateVolume(videoMuted ? videoVolume || 1 : 0)}>{videoMuted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}</button>
         {/* Describe the normalized slider in the percentage units learners expect. */}
         <input className="video-volume-control" type="range" min="0" max="1" step="0.05" value={videoMuted ? 0 : videoVolume} aria-label="Video volume" aria-valuetext={`${Math.round((videoMuted ? 0 : videoVolume) * 100)}%`} onChange={(event) => updateVolume(Number(event.target.value))} />
@@ -1861,8 +2035,8 @@ export function CoursePlayerPage() {
       {fullscreenError && <div className="player-video-error" role="alert">{fullscreenError}</div>}
       </div>
       {watchRequired && current.hasVideo && <p className={`video-watch-guidance ${watchedForCurrent || current.completed ? 'is-watched' : ''}`} role="status" aria-live="polite">{watchGuidance}</p>}
-      {videoBuffering && <p className="video-watch-guidance" role="status" aria-live="polite">{getVideoRecoveryStatusMessage('buffering', watchRequired)}</p>}
-      {videoRecovering && <p className="video-watch-guidance" role="status" aria-live="polite">{getVideoRecoveryStatusMessage('reconnecting', watchRequired)}</p>}
+      {videoBuffering && <p className="video-watch-guidance" role="status" aria-live="polite">{getVideoRecoveryStatusMessage('buffering', watchTrackingActive)}</p>}
+      {videoRecovering && <p className="video-watch-guidance" role="status" aria-live="polite">{getVideoRecoveryStatusMessage('reconnecting', watchTrackingActive)}</p>}
       {videoStalled && !videoRecovering && !videoError && <div className="player-video-error" role="alert"><p>Playback is paused. Your verified progress is saved.</p><Button type="button" variant="secondary" onClick={retryVideoManually}>Retry playback</Button></div>}
       {videoError && <div className="player-video-error" role="alert"><p>The video could not be loaded. Retry, or contact your course administrator if it still will not play.</p><Button type="button" variant="secondary" onClick={retryVideoManually}>Retry video</Button></div>}
       {watchError && <div className="player-video-error" role="alert"><p>{watchError}</p>{canRetryWatchProgressLoad && <Button type="button" variant="secondary" disabled={retryingWatchProgressLoad} aria-busy={retryingWatchProgressLoad} onClick={retryWatchProgressLoad}>{retryingWatchProgressLoad ? 'Checking video…' : 'Retry video check'}</Button>}</div>}
